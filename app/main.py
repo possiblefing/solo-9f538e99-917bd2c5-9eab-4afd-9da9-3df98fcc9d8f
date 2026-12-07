@@ -53,6 +53,7 @@ class ReconcileReq(BaseModel):
     server_id: str
     leases: list[dict] = []
     addresses: list[dict] = []
+    tombstones: list[dict] = []
 
 
 _bg_tasks: set[asyncio.Task] = set()
@@ -181,9 +182,12 @@ async def get_lease(mac: str) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     lease = store.get_lease(mac)
-    if not lease:
-        return {"mac": mac, "lease": None}
-    return {"mac": mac, "lease": {**lease, "active": engine._is_active(lease)}}  # noqa: SLF001
+    tombstone = store.get_tombstone(mac)
+    return {
+        "mac": mac,
+        "lease": {**lease, "active": engine._is_active(lease)} if lease else None,  # noqa: SLF001
+        "tombstone": tombstone,
+    }
 
 
 # ---------------- 演练控制 ----------------
@@ -229,4 +233,4 @@ async def internal_return(req: ReturnReq) -> JSONResponse:
 @app.post("/internal/reconcile", include_in_schema=False)
 async def internal_reconcile(req: ReconcileReq) -> dict:
     _check_link()
-    return engine.internal_reconcile(req.leases, req.addresses)
+    return engine.internal_reconcile(req.leases, req.addresses, req.tombstones)

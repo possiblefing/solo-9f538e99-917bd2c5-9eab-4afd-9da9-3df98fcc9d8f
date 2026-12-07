@@ -90,6 +90,73 @@ def main() -> int:
     dup = {ip for ip in ips_a if ips_a.count(ip) > 1}
     print("  A 侧有效租约 IP 重复集合（应为空）:", dup)
 
+    line("7) 断联释放不复活：两台先有同一租约 -> 断联 -> A 释放 -> 重连对账")
+    mac_rel = "02:00:00:00:00:e1"
+    post(A, "/control/link", {"online": True})
+    r = post(A, "/dhcp/discover", {"mac": mac_rel})
+    rel_ip = r["ip"]
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    print("  两台租约:", get(A, f"/dhcp/lease/{mac_rel}")["lease"]["ip"],
+          get(B, f"/dhcp/lease/{mac_rel}")["lease"]["ip"])
+    post(A, "/control/link", {"online": False})
+    post(B, "/control/link", {"online": False})
+    print("  断联释放:", post(A, "/dhcp/release", {"mac": mac_rel}))
+    print("  A 可发（释放地址已回本端集合）:", get(A, "/status")["available"])
+    print("  A 侧 tombstone:", get(A, f"/dhcp/lease/{mac_rel}")["tombstone"])
+    print("  B 断联中仍持旧副本:", get(B, f"/dhcp/lease/{mac_rel}")["lease"] is not None)
+    post(A, "/control/link", {"online": True})
+    post(B, "/control/link", {"online": True})
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    print("  重连对账后 A 租约:", get(A, f"/dhcp/lease/{mac_rel}")["lease"],
+          " B 租约:", get(B, f"/dhcp/lease/{mac_rel}")["lease"])
+    print("  A 续租:", post(A, "/dhcp/renew", {"mac": mac_rel}).get("reason"))
+    print("  B 续租:", post(B, "/dhcp/renew", {"mac": mac_rel}).get("reason"))
+
+    line("8) 断联释放后在释放端重领新地址：重连后两台都按新租约办理")
+    mac_re, mac_other = "02:00:00:00:00:e2", "02:00:00:00:00:e3"
+    post(A, "/control/link", {"online": True})
+    r = post(A, "/dhcp/discover", {"mac": mac_re})
+    old_ip = r["ip"]
+    post(A, "/dhcp/renew", {"mac": mac_re})
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    post(A, "/control/link", {"online": False})
+    post(B, "/control/link", {"online": False})
+    post(A, "/dhcp/release", {"mac": mac_re})
+    r_other = post(A, "/dhcp/discover", {"mac": mac_other})
+    r_new = post(A, "/dhcp/discover", {"mac": mac_re})
+    print(f"  断联：其它终端领走旧地址 {r_other['ip']}，原终端重领 {r_new['ip']}")
+    post(A, "/control/link", {"online": True})
+    post(B, "/control/link", {"online": True})
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    la = get(A, f"/dhcp/lease/{mac_re}")["lease"]
+    lb = get(B, f"/dhcp/lease/{mac_re}")["lease"]
+    print(f"  重连后两台租约: A={la['ip']}(v{la['version']}) B={lb['ip']}(v{lb['version']})"
+          f"（应均为新地址 {r_new['ip']}）")
+
+    line("9) 迟到快照注入：释放前生成的对端快照不得复活旧租约")
+    mac_late = "02:00:00:00:00:e4"
+    r = post(A, "/dhcp/discover", {"mac": mac_late})
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    stale = {"server_id": "B",
+             "leases": get(B, "/status")["leases"],
+             "addresses": get(B, "/status")["addresses"],
+             "tombstones": []}
+    post(A, "/control/link", {"online": False})
+    post(B, "/control/link", {"online": False})
+    post(A, "/dhcp/release", {"mac": mac_late})
+    post(A, "/control/link", {"online": True})
+    post(B, "/control/link", {"online": True})
+    httpx.post(A + "/internal/reconcile", json=stale, timeout=5).raise_for_status()
+    print("  迟到快照送达后 A 租约（应为 None）:", get(A, f"/dhcp/lease/{mac_late}")["lease"])
+    post(A, "/control/reconcile")
+    post(B, "/control/reconcile")
+    print("  对账后 B 租约（应为 None）:", get(B, f"/dhcp/lease/{mac_late}")["lease"])
+
     print("\n全部场景执行完毕。")
     return 0
 

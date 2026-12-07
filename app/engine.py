@@ -1,9 +1,12 @@
 """DHCP 核心状态机：领址 / 续租 / 释放 / 借址 / 重连对账。
 
 一致性约定：
-- 联通时每次写操作成功后 best-effort 推送租约给对端；
+- 联通时每次写操作成功后 best-effort 推送租约/释放标记给对端；
 - 断联时只发自己持有(holder=本端)的地址，同一 IP 的有效租约至多一份；
-- 重连对账按 (version, mac) 归并租约，split-brain 取高版本并记日志。
+- 释放不写空日志而是落持久化 tombstone（version=租约版本+1，随 SQLite 卷保存），
+  断联释放、释放端重启、释放前的旧快照晚到，都不会让旧租约复活；
+- 重连对账按 (version, mac) 归并租约、tombstone 取高版本且平手算释放赢，
+  split-brain 取高版本并把被裁租约转 tombstone 防止对端再推回来。
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ REASONS = {
     "PEER_EXHAUSTED": "本端地址用完，向对端借址失败：对端也没有空闲地址",
     "NOT_HOLDER": "该地址不由本端持有，且同步链路断开，无法处理",
     "NAK_UNKNOWN_LEASE": "没有可识别的有效租约，无法续租，请重新领址",
+    "NAK_RELEASED": "租约已被终端释放，无法续租，请重新领址",
     "NAK_EXPIRED": "租约已过期，请重新领址",
     "NAK_TAKEN": "请求的地址已被其它终端占用",
     "NAK_BAD_IP": "请求的地址不在共享地址池中",
@@ -48,6 +52,18 @@ class Engine:
     # ---------- 基础判定 ----------
     def _is_active(self, lease: dict) -> bool:
         return lease["expires_at"] > self.clock.now()
+
+    def _next_version(self, mac: str, existing: dict | None = None) -> int:
+        """新租约版本号：必须同时压过本地旧租约与已落盘的释放 tombstone。
+
+        释放后重新领址时若版本从 1 重新计数，对端仍持有的释放前副本（版本更高）
+        会在重连对账时盖掉新租约；因此版本取 max(旧租约, tombstone) + 1。
+        """
+        tomb = self.store.get_tombstone(mac)
+        return max(
+            existing["version"] if existing else 0,
+            tomb["version"] if tomb else 0,
+        ) + 1
 
     def _active_leased_ips(self) -> set[str]:
         return {l["ip"] for l in self.store.all_leases() if self._is_active(l)}
@@ -84,6 +100,7 @@ class Engine:
                 }
                 for l in self.store.all_leases()
             ],
+            "tombstones": self.store.all_tombstones(),
         }
 
     # ---------- 同步开关 ----------
@@ -101,19 +118,35 @@ class Engine:
     def link_online(self) -> bool:
         return self.store.get_kv("link_online") != "0"
 
-    async def _push_lease(self, lease: dict) -> None:
-        """联通时把单条租约 best-effort 推给对端。"""
+    async def _push_state(self, *, leases: list[dict] | None = None,
+                          tombstones: list[dict] | None = None) -> None:
+        """联通时把租约/释放标记 best-effort 推给对端（在现有同步超时内等确认）。
+
+        本地已落盘：推送失败（断链、对端慢或超时）不影响本地结果，
+        差额由重连后的全量对账补齐。
+        """
         if not self.link_online():
             return
         try:
             await asyncio.to_thread(
                 self.sync.reconcile,
                 server_id=self.server_id,
-                leases=[lease],
+                leases=leases or [],
+                tombstones=tombstones or [],
                 addresses=self.store.list_addresses(),
             )
         except SyncUnavailable as exc:
-            self.log("SYNC_FAIL", f"租约推送失败（本地仍已确认）: {exc}")
+            self.log("SYNC_FAIL", f"状态推送失败（本地已确认，待对账补齐）: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 推送是 best-effort，不能反过来拖垮本地已确认的结果
+            self.log("SYNC_FAIL", f"状态推送异常（本地已确认，待对账补齐）: {exc!r}")
+
+    async def _push_lease(self, lease: dict) -> None:
+        """联通时把单条租约 best-effort 推给对端。"""
+        await self._push_state(leases=[lease])
+
+    async def _push_tombstone(self, tombstone: dict) -> None:
+        """联通时把单条释放标记 best-effort 推给对端。"""
+        await self._push_state(tombstones=[tombstone])
 
     # ---------- 领址 ----------
     async def _borrow_from_peer(self, wanted_ip: str | None = None) -> str | None:
@@ -172,7 +205,7 @@ class Engine:
             if existing and self._is_active(existing):
                 # 已有有效租约：DISCOVER 直接续租该地址（RFC 重新确认语义）
                 existing["expires_at"] = now + self.ttl
-                existing["version"] += 1
+                existing["version"] = self._next_version(mac, existing)
                 existing["server_id"] = self.server_id
                 with self.store.lock():
                     self.store.upsert_lease(**existing)
@@ -188,7 +221,7 @@ class Engine:
                         "reason": reason, "reason_text": REASONS[reason]}
 
             lease = {"mac": mac, "ip": ip, "expires_at": now + self.ttl,
-                     "server_id": self.server_id, "version": (existing["version"] + 1) if existing else 1}
+                     "server_id": self.server_id, "version": self._next_version(mac, existing)}
             with self.store.lock():
                 self.store.upsert_lease(**lease)
             self.log("DISCOVER", f"{mac} 领到 {ip}，到期模拟时刻 {lease['expires_at']}")
@@ -217,7 +250,7 @@ class Engine:
                 if not self._is_active(existing):
                     # 过期重新发放：同一地址可再次分配给同一终端
                     existing["expires_at"] = now + self.ttl
-                    existing["version"] += 1
+                    existing["version"] = self._next_version(mac, existing)
                     existing["server_id"] = self.server_id
                     with self.store.lock():
                         self.store.upsert_lease(**existing)
@@ -226,7 +259,7 @@ class Engine:
                     return self._ack(existing)
                 # 有效租约确认
                 existing["expires_at"] = now + self.ttl
-                existing["version"] += 1
+                existing["version"] = self._next_version(mac, existing)
                 existing["server_id"] = self.server_id
                 with self.store.lock():
                     self.store.upsert_lease(**existing)
@@ -239,7 +272,7 @@ class Engine:
             if ip is None:
                 return self._nak(reason, mac)
             lease = {"mac": mac, "ip": target, "expires_at": now + self.ttl,
-                     "server_id": self.server_id, "version": 1}
+                     "server_id": self.server_id, "version": self._next_version(mac, None)}
             with self.store.lock():
                 self.store.upsert_lease(**lease)
             self.log("REQUEST", f"{mac} 新确认 {target}")
@@ -247,14 +280,19 @@ class Engine:
             return self._ack(lease)
 
     async def renew(self, mac: str) -> dict:
-        """DHCPRENEW：断联期间在任一侧确认的租约，重连后可在任一侧续租。"""
+        """DHCPRENEW：断联期间在任一侧确认的租约，重连后可在任一侧续租。
+
+        已释放的租约（存在 tombstone）明确拒绝续租，防止终端续上一笔本应作废的租约。
+        """
         async with self._lock:
             lease = self.store.get_lease(mac)
             if lease is None:
+                if self.store.get_tombstone(mac) is not None:
+                    return self._nak("NAK_RELEASED", mac)
                 return self._nak("NAK_UNKNOWN_LEASE", mac)
             now = self.clock.now()
             lease["expires_at"] = now + self.ttl
-            lease["version"] += 1
+            lease["version"] = self._next_version(mac, lease)
             lease["server_id"] = self.server_id
             with self.store.lock():
                 self.store.upsert_lease(**lease)
@@ -263,18 +301,33 @@ class Engine:
             return self._ack(lease)
 
     async def release(self, mac: str) -> dict:
+        """释放租约：先在本机 SQLite 事务里落 tombstone + 删租约，再 best-effort 通知对端。
+
+        - 断联时：本地落盘即确认，本端持有的地址随即可重新发放，
+          tombstone 留在 SQLite 卷里，即使本端随后重启，重连对账时仍会传播给对端；
+        - 联通时：在现有同步超时内等对端确认，超时/失败仍按本地释放成功处理；
+        - 幂等：重复释放以已落盘的 tombstone 为准，直接确认。
+        """
         async with self._lock:
             lease = self.store.get_lease(mac)
             if lease is None:
+                tomb = self.store.get_tombstone(mac)
+                if tomb is not None:
+                    self.log("RELEASE",
+                             f"{mac} 租约此前已释放（tombstone v{tomb['version']}），重复释放幂等确认")
+                    return {"ok": True, "released": tomb["ip"]}
                 self.log("RELEASE", f"{mac} 无租约，忽略")
                 return {"ok": True, "released": None}
+            tomb_version = lease["version"] + 1
             with self.store.lock():
-                self.store.delete_lease(mac)
-            self.log("RELEASE", f"{mac} 释放 {lease['ip']}，地址回到可发集合")
-            # 通知对端删除（联通时），tombstone=1 显式表示释放
+                self.store.release_lease(
+                    mac, ip=lease["ip"], version=tomb_version,
+                    released_at=self.clock.now(), server_id=self.server_id,
+                )
+            self.log("RELEASE",
+                     f"{mac} 释放 {lease['ip']}（tombstone v{tomb_version} 已落盘），地址回到本端可发集合")
             if self.link_online():
-                stale = dict(lease, expires_at=0, version=lease["version"] + 1, tombstone=1)
-                await self._push_lease(stale)
+                await self._push_tombstone(self.store.get_tombstone(mac))
             return {"ok": True, "released": lease["ip"]}
 
     def _ack(self, lease: dict) -> dict:
@@ -310,11 +363,51 @@ class Engine:
             self.log("RETURN", f"{requester} 归还 {ip}")
         return {"ok": True}
 
-    def internal_reconcile(self, peer_leases: list[dict], peer_addresses: list[dict]) -> dict:
-        """合并对端数据；返回本端全量数据供对端反向合并。"""
+    def _merge_tombstone(self, tomb: dict, notes: list[str]) -> None:
+        """并入一条释放标记：版本高者胜（调用方须已持有 store 锁）。"""
+        local = self.store.get_tombstone(tomb["mac"])
+        if local is None or tomb["version"] > local["version"]:
+            self.store.upsert_tombstone(
+                tomb["mac"], tomb.get("ip", ""), tomb["version"],
+                tomb.get("released_at", 0), tomb.get("server_id", "?"),
+            )
+            notes.append(f"并入释放标记 {tomb['mac']} v{tomb['version']}")
+
+    def internal_reconcile(self, peer_leases: list[dict], peer_addresses: list[dict],
+                           peer_tombstones: list[dict] | None = None) -> dict:
+        """合并对端数据；返回本端全量数据（含 tombstone）供对端反向合并。
+
+        归并顺序：先释放标记、再地址、最后租约——释放前生成的旧快照即使晚到，
+        其中的租约也会被本端 tombstone 挡下，不会复活、更不会盖掉新租约。
+        """
         merged_notes: list[str] = []
         with self.store.lock():
-            # 1) 地址持有关系并集
+            # 0) 释放标记：显式 tombstone 列表 + 兼容旧版内联在租约里的 tombstone 条目
+            for tomb in peer_tombstones or []:
+                self._merge_tombstone(tomb, merged_notes)
+            live_leases: list[dict] = []
+            for incoming in peer_leases:
+                if incoming.get("tombstone") or incoming.get("expires_at", 0) == 0:
+                    self._merge_tombstone(
+                        {"mac": incoming["mac"], "ip": incoming.get("ip", ""),
+                         "version": incoming["version"], "released_at": 0,
+                         "server_id": incoming.get("server_id", "?")},
+                        merged_notes,
+                    )
+                else:
+                    live_leases.append(incoming)
+
+            # 1) tombstone 清杀本地租约：版本 <= tombstone 的一律删除（平手算释放赢）
+            for tomb in self.store.all_tombstones():
+                local = self.store.get_lease(tomb["mac"])
+                if local and local["version"] <= tomb["version"]:
+                    self.store.delete_lease(local["mac"])
+                    merged_notes.append(
+                        f"释放标记生效：删除 {local['mac']} 的租约 {local['ip']}"
+                        f"（租约 v{local['version']} <= tombstone v{tomb['version']}）"
+                    )
+
+            # 2) 地址持有关系并集
             #    保护规则：本端若有该 IP 的有效租约（如借址后已发放），持有关系不被旧视图覆盖
             active_ip_holders = {l["ip"] for l in self.store.all_leases() if self._is_active(l)}
             for row in peer_addresses:
@@ -327,14 +420,14 @@ class Engine:
                         continue
                     self.store.hold_address(row["ip"], row["holder"])
 
-            # 2) 租约按 version 归并
-            for incoming in peer_leases:
-                if incoming.get("tombstone") or incoming.get("expires_at", 0) == 0:
-                    # 对端释放通知（tombstone）
-                    local = self.store.get_lease(incoming["mac"])
-                    if local and local["version"] <= incoming["version"]:
-                        self.store.delete_lease(incoming["mac"])
-                        merged_notes.append(f"同步删除 {incoming['mac']} 的租约")
+            # 3) 租约按 version 归并；被 tombstone 覆盖的迟到副本直接丢弃
+            for incoming in live_leases:
+                tomb = self.store.get_tombstone(incoming["mac"])
+                if tomb and incoming["version"] <= tomb["version"]:
+                    merged_notes.append(
+                        f"忽略 {incoming['mac']} 的迟到旧租约 {incoming['ip']}"
+                        f"（v{incoming['version']} <= tombstone v{tomb['version']}）"
+                    )
                     continue
                 local = self.store.get_lease(incoming["mac"])
                 if local is None or incoming["version"] > local["version"]:
@@ -350,7 +443,8 @@ class Engine:
                         winner["server_id"], winner["version"],
                     )
 
-            # 3) split-brain 检测：同一 IP 上出现两份不同 mac 的有效租约
+            # 4) split-brain 检测：同一 IP 上出现两份不同 mac 的有效租约。
+            #    被裁掉的租约转 tombstone，防止对端下次对账把它再推回来（复活抖动）。
             by_ip: dict[str, list[dict]] = {}
             for lease in self.store.all_leases():
                 if self._is_active(lease):
@@ -360,17 +454,26 @@ class Engine:
                     holders.sort(key=lambda l: (-l["version"], l["mac"]))
                     keep, drop = holders[0], holders[1:]
                     for d in drop:
-                        self.store.delete_lease(d["mac"])
+                        self.store.release_lease(
+                            d["mac"], ip=d["ip"], version=d["version"] + 1,
+                            released_at=self.clock.now(), server_id=self.server_id,
+                        )
                         merged_notes.append(
                             f"split-brain: {ip} 同时租给 {keep['mac']}/{d['mac']}，"
-                            f"保留高版本 {keep['mac']}(v{keep['version']})"
+                            f"保留高版本 {keep['mac']}(v{keep['version']})，"
+                            f"{d['mac']} 的租约转释放标记防复活"
                         )
 
-            snapshot = {"leases": self.store.all_leases(), "addresses": self.store.list_addresses()}
+            snapshot = {
+                "leases": self.store.all_leases(),
+                "addresses": self.store.list_addresses(),
+                "tombstones": self.store.all_tombstones(),
+            }
         if merged_notes:
             for note in merged_notes:
                 self.log("RECONCILE", note)
-        self.log("RECONCILE", f"已并入对端 {len(peer_leases)} 条租约")
+        self.log("RECONCILE",
+                 f"已并入对端 {len(peer_leases)} 条租约、{len(peer_tombstones or [])} 条释放标记")
         return snapshot
 
     async def reconcile(self) -> dict:
@@ -378,14 +481,17 @@ class Engine:
             return {"ok": False, "detail": "链路断开"}
         with self.store.lock():
             payload_leases = self.store.all_leases()
+            payload_tombstones = self.store.all_tombstones()
             payload_addresses = self.store.list_addresses()
         snapshot = await asyncio.to_thread(
             self.sync.reconcile,
             server_id=self.server_id,
             leases=payload_leases,
+            tombstones=payload_tombstones,
             addresses=payload_addresses,
         )
-        self.internal_reconcile(snapshot["leases"], snapshot["addresses"])
+        self.internal_reconcile(snapshot["leases"], snapshot["addresses"],
+                                snapshot.get("tombstones"))
         return {"ok": True}
 
     def events(self, limit: int = 30) -> list[dict]:

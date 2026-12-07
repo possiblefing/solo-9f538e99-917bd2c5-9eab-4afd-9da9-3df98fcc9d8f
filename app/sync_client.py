@@ -30,8 +30,10 @@ class SyncClient:
     def return_address(self, *, ip: str, server_id: str) -> dict:
         return self._post("/internal/return", {"ip": ip, "server_id": server_id})
 
-    def reconcile(self, *, server_id: str, leases: list[dict], addresses: list[dict]) -> dict:
+    def reconcile(self, *, server_id: str, leases: list[dict], addresses: list[dict],
+                  tombstones: list[dict] | None = None) -> dict:
         return self._post(
             "/internal/reconcile",
-            {"server_id": server_id, "leases": leases, "addresses": addresses},
+            {"server_id": server_id, "leases": leases, "addresses": addresses,
+             "tombstones": tombstones or []},
         )
