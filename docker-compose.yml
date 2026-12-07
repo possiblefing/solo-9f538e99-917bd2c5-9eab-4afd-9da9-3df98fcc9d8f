@@ -1,0 +1,62 @@
+services:
+  server-a:
+    build: .
+    image: dhcp-drill:latest
+    container_name: dhcp-server-a
+    environment:
+      SERVER_ID: A
+      PEER_API: http://server-b:8000
+      PEER_DOCS_URL: /b/docs
+      SERVER_IP: 10.0.0.1
+      UDP_PORT: "6767"
+      DB_PATH: /data/dhcp-a.db
+      LEASE_TTL: "120"
+    volumes:
+      - data-a:/data
+    ports:
+      - "9101:8000"
+      - "6767:6767/udp"
+    networks:
+      - dhcpnet
+
+  server-b:
+    build: .
+    image: dhcp-drill:latest
+    container_name: dhcp-server-b
+    environment:
+      SERVER_ID: B
+      PEER_API: http://server-a:8000
+      PEER_DOCS_URL: /a/docs
+      SERVER_IP: 10.0.0.2
+      UDP_PORT: "6767"
+      DB_PATH: /data/dhcp-b.db
+      LEASE_TTL: "120"
+    volumes:
+      - data-b:/data
+    ports:
+      - "9102:8000"
+      - "6768:6767/udp"
+    networks:
+      - dhcpnet
+
+  portal:
+    # 统一入口：http://localhost:9000/a/docs 与 /b/docs 在两台服务器间切换
+    image: nginx:1.27-alpine
+    container_name: dhcp-portal
+    depends_on:
+      - server-a
+      - server-b
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "9000:80"
+    networks:
+      - dhcpnet
+
+volumes:
+  data-a:
+  data-b:
+
+networks:
+  dhcpnet:
+    driver: bridge
